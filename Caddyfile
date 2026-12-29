@@ -1,0 +1,14 @@
+# The web app and bridge programs use HTTPS.
+{$DOMAIN} {
+	reverse_proxy api:4000
+}
+
+# Many fingerprint devices can only speak plain HTTP. Only their protocol is exposed here.
+http://{$DOMAIN} {
+	handle /iclock/* {
+		reverse_proxy api:4000
+	}
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}

@@ -1,10 +1,19 @@
-# Nestjs specific
-/dist
+# Dependencies and build output
 /node_modules
+/dist
 /build
-/tmp
+*.tsbuildinfo
 
-# Logs
+# Environment variables: database password, JWT_SECRET, PROXY_SECRET. Keep only the example.
+.env
+.env.*
+!.env.example
+
+# Database backups from scripts/backup.sh: they hold customer details and staff CNIC images
+/backups
+*.dump
+
+# Logs and test output
 logs
 *.log
 npm-debug.log*
@@ -12,13 +21,16 @@ pnpm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 lerna-debug.log*
+coverage
 
-# dotenv environment variable files
-.env
-.env.development
-.env.test
-.env.production
-
-# temp directory
+# Temporary files
+/tmp
 .temp
 .tmp
+
+# Editors and operating system
+.DS_Store
+Thumbs.db
+.idea
+.vscode/*
+!.vscode/extensions.json
