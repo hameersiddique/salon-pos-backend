@@ -4,6 +4,7 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { IsIn, IsOptional } from 'class-validator';
 import { DataSource } from 'typeorm';
 import { CurrentActor, Perms, type Actor } from '../common/auth';
+import { scopeOf } from '../common/branch';
 import { FilterQuery } from '../common/http';
 import { Audit, SettingsStore } from '../common/shared';
 import { dashboard, type Filters } from '../core/analytics';
@@ -45,20 +46,25 @@ export class InsightsService {
     return { settings, today, filters };
   }
 
-  private bills(filters: Filters, from: string, to: string, timeZone: string, orRefunded = false) {
+  private bills(actor: Actor, filters: Filters, from: string, to: string, timeZone: string, orRefunded = false) {
     return this.store.load({
-      from: localToUtc(from, '00:00', timeZone), until: localToUtc(addDays(to, 1), '00:00', timeZone), orRefunded,
+      from: localToUtc(from, '00:00', timeZone), until: localToUtc(addDays(to, 1), '00:00', timeZone), orRefunded, branchIds: scopeOf(actor),
       staffUserId: filters.staffUserId, servedById: filters.servedById, serviceId: filters.serviceId, dealId: filters.dealId, method: filters.method, status: filters.status,
     });
   }
 
-  private async expenses(from: string, to: string): Promise<Expense[]> {
+  private async expenses(actor: Actor, from: string, to: string): Promise<Expense[]> {
     const rows = await this.db.query(
-      "SELECT id, to_char(date, 'YYYY-MM-DD') AS date, category, description, amount, voided, created_by_name FROM expenses WHERE date BETWEEN $1 AND $2", [from, to]);
-    return rows.map((e: any) => ({ id: e.id, date: e.date, category: e.category, description: e.description, amount: Number(e.amount), voided: e.voided, createdByName: e.created_by_name }));
+      `SELECT e.id, to_char(e.date, 'YYYY-MM-DD') AS date, e.category, e.description, e.amount, e.voided, e.created_by_name,
+         e.paid_from_drawer, e.branch_id, b.name AS branch_name
+       FROM expenses e JOIN branches b ON b.id = e.branch_id WHERE e.date BETWEEN $1 AND $2 AND e.branch_id = ANY($3)`, [from, to, scopeOf(actor)]);
+    return rows.map((e: any) => ({
+      id: e.id, date: e.date, category: e.category, description: e.description, amount: Number(e.amount), voided: e.voided, createdByName: e.created_by_name,
+      paidFromDrawer: e.paid_from_drawer, branchId: e.branch_id, branchName: e.branch_name,
+    }));
   }
 
-  async dashboard(q: DashboardQuery) {
+  async dashboard(actor: Actor, q: DashboardQuery) {
     const { settings, today, filters } = await this.context(q);
     const tz = settings.timezone;
     // The "today / week / month / year" cards need bills outside the chosen dates too.
@@ -66,12 +72,12 @@ export class InsightsService {
     const weekStart = addDays(today, -weekday(today));
     const loadFrom = [filters.from, yearStart, weekStart].sort()[0];
     const loadTo = filters.to > today ? filters.to : today;
-    const transactions = await this.bills(filters, loadFrom, loadTo, tz);
+    const transactions = await this.bills(actor, filters, loadFrom, loadTo, tz);
     const ids = [...new Set(transactions.map((t) => t.customerId))];
     const [first, [{ n }], expenses] = await Promise.all([
       this.db.query("SELECT customer_id, min(created_at) AS first FROM transactions WHERE status <> 'cancelled' AND customer_id = ANY($1) GROUP BY customer_id", [ids]),
       this.db.query('SELECT count(*)::int AS n FROM customers'),
-      this.expenses(filters.from, filters.to),
+      this.expenses(actor, filters.from, filters.to),
     ]);
     return dashboard({
       transactions, customers: [], customerCount: n, expenses, settings, filters, granularity: q.granularity ?? 'day', today,
@@ -87,10 +93,10 @@ export class InsightsService {
     const needsStaff = attendanceReport || type.startsWith('staff');
     const needsCustomers = type.startsWith('customers_');
     const [transactions, customers, staff, attendance] = await Promise.all([
-      attendanceReport ? [] : this.bills(filters, filters.from, filters.to, settings.timezone, type === 'refunds'),
+      attendanceReport ? [] : this.bills(actor, filters, filters.from, filters.to, settings.timezone, type === 'refunds'),
       needsCustomers ? this.db.getRepository(CustomerRow).find({ order: { name: 'ASC' } }).then((rows) => rows.map(toCustomer)) : [],
-      needsStaff ? this.staff.all() : [],
-      needsStaff ? this.attendance.records({ from: filters.from, to: filters.to }) : [],
+      needsStaff ? this.staff.scoped(actor) : [],
+      needsStaff ? this.attendance.records({ from: filters.from, to: filters.to, branchIds: scopeOf(actor) }) : [],
     ]);
     return buildReport(type, { transactions, customers, staff, attendance, settings, filters });
   }
@@ -109,7 +115,7 @@ export class InsightsService {
 @Controller('dashboard')
 class DashboardController {
   constructor(private readonly insights: InsightsService) {}
-  @Perms('dashboard.view') @Get() get(@Query() q: DashboardQuery) { return this.insights.dashboard(q); }
+  @Perms('dashboard.view') @Get() get(@CurrentActor() a: Actor, @Query() q: DashboardQuery) { return this.insights.dashboard(a, q); }
 }
 
 @Controller('reports')

@@ -6,8 +6,10 @@ beforeAll(async () => { t = await startApp(); admin = await t.admin(); });
 afterAll(() => t?.close());
 
 const PUBLIC = new Set(['post /api/v1/auth/login', 'post /api/v1/auth/refresh', 'post /api/v1/auth/logout',
-  'post /api/v1/biometric/events', 'post /api/v1/biometric/heartbeat', 'get /api/v1/health']);
-const SIGNED_IN = new Set(['get /api/v1/auth/me', 'post /api/v1/auth/change-password', 'get /api/v1/settings',
+  'post /api/v1/biometric/events', 'post /api/v1/biometric/heartbeat', 'get /api/v1/health',
+  // What the salon's public website shows; test/public.test.mjs checks that it holds nothing internal.
+  'get /api/v1/public/salon']);
+const SIGNED_IN = new Set(['get /api/v1/auth/me', 'get /api/v1/branches', 'post /api/v1/auth/change-password', 'get /api/v1/settings',
   'get /api/v1/notifications', 'post /api/v1/notifications/read', 'get /api/v1/notifications/stream']);
 
 async function routes() {

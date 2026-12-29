@@ -43,6 +43,7 @@ class SettingsDto {
   @IsOptional() @IsString() @MaxLength(500) receiptFooter?: string;
   @IsOptional() @IsBoolean() receiptShowPhone?: boolean;
   @IsOptional() @IsBoolean() receiptShowStaff?: boolean;
+  @IsOptional() @IsString() @MaxLength(500) whatsappMessage?: string;
   @IsOptional() @IsArray() @ArrayUnique() @ArrayMaxSize(7) @IsInt({ each: true }) @Min(0, { each: true }) @Max(6, { each: true }) workingDays?: number[];
   @IsOptional() @Matches(HHMM, { message: 'Opening time must look like 10:00' }) workStart?: string;
   @IsOptional() @Matches(HHMM, { message: 'Closing time must look like 22:00' }) workEnd?: string;
@@ -93,15 +94,18 @@ export class SystemService implements OnModuleDestroy {
 
   // ---- Notifications ----
   private visible(actor: Actor) {
-    // $1 = sees everything, $2 = permissions held
-    return { clause: '(n.permission IS NULL OR $1::boolean OR n.permission = ANY($2::text[]))', params: [actor.isSuperAdmin, actor.permissions] };
+    // $1 = sees everything, $2 = permissions held, $3 = branches they see (all of theirs, whichever one is chosen)
+    return {
+      clause: '(n.permission IS NULL OR $1::boolean OR n.permission = ANY($2::text[])) AND (n.branch_id IS NULL OR n.branch_id = ANY($3::uuid[]))',
+      params: [actor.isSuperAdmin, actor.permissions, actor.branches.map((b) => b.id)],
+    };
   }
 
   async notifications(actor: Actor) {
     const { clause, params } = this.visible(actor);
     const rows = await this.db.query(
       `SELECT n.id, n.type, n.title, n.body, n.created_at,
-         n.created_at <= coalesce((SELECT read_at FROM notification_reads WHERE user_id = $3), '-infinity') AS read
+         n.created_at <= coalesce((SELECT read_at FROM notification_reads WHERE user_id = $4), '-infinity') AS read
        FROM notifications n WHERE ${clause} ORDER BY n.created_at DESC LIMIT 100`, [...params, actor.id]);
     return {
       items: rows.slice(0, 30).map((n: any) => ({ id: n.id, type: n.type, title: n.title, body: n.body, createdAt: n.created_at.toISOString(), read: n.read })),

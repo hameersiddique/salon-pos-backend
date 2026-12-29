@@ -46,8 +46,10 @@ export class Notifier {
   constructor(@InjectDataSource() private readonly db: DataSource) {}
 
   /** Call after the related database transaction has committed. */
-  async push(type: string, title: string, body: string, permission: string | null) {
-    await this.db.query('INSERT INTO notifications (type, title, body, permission) VALUES ($1,$2,$3,$4)', [type, title, body, permission]);
+  /** With a branch, only people who work at that branch (or see every branch) get it. */
+  async push(type: string, title: string, body: string, permission: string | null, branchId: string | null = null) {
+    await this.db.query('INSERT INTO notifications (type, title, body, permission, branch_id) VALUES ($1,$2,$3,$4,$5)',
+      [type, title, body, permission, branchId]);
     this.events.next();
   }
 }

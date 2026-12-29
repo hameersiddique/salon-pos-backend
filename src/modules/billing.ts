@@ -2,13 +2,16 @@
 import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, HttpCode, Injectable, Module, NotFoundException, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator';
 import { createHash } from 'node:crypto';
 import { DataSource, type EntityManager } from 'typeorm';
 import { CurrentActor, Perms, type Actor } from '../common/auth';
 import { FilterQuery, MAX_AMOUNT, pageOf, Trim } from '../common/http';
+import { assertInScope, scopeOf, workingBranch } from '../common/branch';
+import { drawerMoment } from '../common/drawer';
 import { Audit, Notifier, SettingsStore } from '../common/shared';
 import { formatMoney } from '../core/money';
+import { canRedeem, earnsStamp, isLoyaltyOn } from '../core/loyalty';
 import { can } from '../core/permissions';
 import { buildQuote } from '../core/pricing';
 import type { Customer, Quote, Transaction } from '../core/types';
@@ -32,6 +35,8 @@ export class QuoteDto {
   @IsOptional() @IsUUID() customerId?: string | null;
   @IsArray() @ArrayMinSize(1) @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => CartItemDto) items: CartItemDto[];
   @IsOptional() @ValidateNested() @Type(() => ManualDiscountDto) manualDiscount?: ManualDiscountDto | null;
+  /** Use the customer's loyalty stamps for the free reward service. */
+  @IsOptional() @IsBoolean() redeemLoyalty?: boolean;
 }
 export class CreateTransactionDto extends QuoteDto {
   @IsString() @MinLength(8) @MaxLength(100) idempotencyKey: string;
@@ -55,7 +60,7 @@ const fingerprint = (dto: CreateTransactionDto) => createHash('sha256').update(J
   dto.customerId ?? null, dto.items.map((i) => [i.type, i.id, i.quantity]),
   dto.manualDiscount?.value ? [dto.manualDiscount.type, dto.manualDiscount.value, dto.manualDiscount.reason] : null,
   dto.paymentMethod, dto.amountReceived ?? null, dto.reference ?? '', dto.expectedTotal,
-  dto.servedByStaffId === undefined ? 'self' : dto.servedByStaffId,
+  dto.servedByStaffId === undefined ? 'self' : dto.servedByStaffId, !!dto.redeemLoyalty,
 ])).digest('hex');
 
 @Injectable()
@@ -82,8 +87,17 @@ export class BillingService {
     const services = await this.catalog.services(m);
     const deals = await this.catalog.deals(m);
     const rules = can(actor, 'discounts.apply') ? await this.catalog.rules(m) : [];
+    let redeem: string | null = null;
+    if (dto.redeemLoyalty) {
+      if (!isLoyaltyOn(settings.loyalty)) throw new BadRequestException('The loyalty stamp card is switched off.');
+      if (!customer) throw new BadRequestException('Choose the customer to use their stamps.');
+      if (!canRedeem(settings.loyalty, customer.stamps)) {
+        throw new BadRequestException(`${customer.name} has ${customer.stamps} of ${settings.loyalty.stampsRequired} stamps, not enough for the reward yet.`);
+      }
+      redeem = settings.loyalty.rewardServiceId;
+    }
     const quote: Quote = buildQuote({
-      items: dto.items, services, deals, rules, customer, manual, settings, today: dayKey(new Date(), settings.timezone),
+      items: dto.items, services, deals, rules, customer, manual, settings, today: dayKey(new Date(), settings.timezone), redeem,
     });
     await this.checkUsage(dto, deals, customer, m);
     return { customer, quote, settings, rules };
@@ -107,8 +121,11 @@ export class BillingService {
     }
   }
 
-  /** The staff member credited with doing the service. */
+  /** The staff member credited with doing the service. Choosing someone else needs its own permission. */
   private async servedBy(actor: Actor, requested: string | null | undefined, m: EntityManager) {
+    if (requested !== undefined && requested !== actor.staffId && !can(actor, 'transactions.served_by')) {
+      throw new ForbiddenException('You do not have permission to choose who served the sale.');
+    }
     const id = requested === undefined ? actor.staffId : requested;
     if (!id) return { id: null, name: actor.name };
     const [row] = await m.query('SELECT id, name, status FROM staff WHERE id = $1', [id]);
@@ -122,6 +139,7 @@ export class BillingService {
   }
 
   async create(actor: Actor, dto: CreateTransactionDto): Promise<Transaction> {
+    const branchId = workingBranch(actor);
     const hash = fingerprint(dto);
     const result = await this.db.transaction('READ COMMITTED', async (m) => {
       // Two copies of the same request wait for each other here, so only one bill is ever saved.
@@ -149,21 +167,32 @@ export class BillingService {
       const receiptNo = `R-${String(n).padStart(6, '0')}`;
       const manualReason = quote.manualDiscount ? dto.manualDiscount!.reason : '';
       const served = await this.servedBy(actor, dto.servedByStaffId, m);
+      // The stamp card: using the reward spends the stamps; any other qualifying visit adds one.
+      const program = settings.loyalty;
+      const loyaltyOn = isLoyaltyOn(program);
+      const used = quote.loyaltyDiscount > 0 ? program.stampsRequired : 0;
+      const earned = loyaltyOn && earnsStamp(program, quote.lines, used > 0);
+      const stampsAfter = loyaltyOn ? customer!.stamps - used + (earned ? 1 : 0) : null;
+      const at = await drawerMoment(m);
       const [{ id }] = await m.query(
         `INSERT INTO transactions (number, idempotency_key, request_hash, customer_id, customer_name, customer_phone, staff_user_id, staff_name,
            served_by_staff_id, served_by_name,
            subtotal, deal_discount, customer_discount, manual_discount, customer_rule_id, customer_rule_name, discount_order,
-           tax, tax_rate, tax_inclusive, total, status, manual_reason)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,'completed',$22) RETURNING id`,
+           tax, tax_rate, tax_inclusive, total, status, manual_reason, created_at,
+           loyalty_discount, loyalty_reward_name, loyalty_stamps_after, loyalty_required, loyalty_earned, loyalty_used, branch_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,'completed',$22,$23,$24,$25,$26,$27,$28,$29,$30)
+         RETURNING id`,
         [number, dto.idempotencyKey, hash, customer!.id, customer!.name, customer!.phone, actor.id, actor.name, served.id, served.name,
           quote.subtotal, quote.dealDiscount, quote.customerDiscount, quote.manualDiscount, quote.customerRuleId, quote.customerRuleName,
-          quote.discountOrder, quote.tax, quote.taxRate, quote.taxInclusive, quote.total, manualReason]);
+          quote.discountOrder, quote.tax, quote.taxRate, quote.taxInclusive, quote.total, manualReason, at,
+          quote.loyaltyDiscount, quote.loyaltyRewardName, stampsAfter, loyaltyOn ? program.stampsRequired : null, earned, used, branchId]);
 
       for (const [position, line] of quote.lines.entries()) {
         await m.query(
-          `INSERT INTO transaction_items (transaction_id, position, type, ref_id, name, quantity, unit_price, original, deal_discount, net, components)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-          [id, position, line.type, line.refId, line.name, line.quantity, line.unitPrice, line.original, line.dealDiscount, line.net, JSON.stringify(line.components)]);
+          `INSERT INTO transaction_items (transaction_id, position, type, ref_id, name, quantity, unit_price, original, deal_discount, loyalty_discount, net, components)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [id, position, line.type, line.refId, line.name, line.quantity, line.unitPrice, line.original, line.dealDiscount, line.loyaltyDiscount,
+            line.net, JSON.stringify(line.components)]);
       }
 
       // How each discount was worked out, kept with the bill.
@@ -173,6 +202,8 @@ export class BillingService {
           details: { lines: quote.lines.filter((l) => l.dealDiscount > 0).map((l) => ({ deal: l.name, original: l.original, discount: l.dealDiscount })) } },
         { kind: 'customer', amount: quote.customerDiscount, ruleId: quote.customerRuleId, ruleName: quote.customerRuleName, reason: null,
           details: { rule, order: quote.discountOrder, subtotal: quote.subtotal, visitNumber: customer!.totalVisits + 1, spentBefore: customer!.totalSpent } },
+        { kind: 'loyalty', amount: quote.loyaltyDiscount, ruleId: null, ruleName: quote.loyaltyRewardName, reason: null,
+          details: { stampsUsed: used } },
         { kind: 'manual', amount: quote.manualDiscount, ruleId: null, ruleName: null, reason: manualReason,
           details: { type: dto.manualDiscount?.type, value: dto.manualDiscount?.value } },
       ];
@@ -188,22 +219,29 @@ export class BillingService {
          VALUES ($1,$2,$3,$4,$5,$6,'paid')`,
         [id, method.code, quote.total, received, received - quote.total, dto.reference ?? '']);
       await m.query('INSERT INTO receipts (transaction_id, receipt_no) VALUES ($1,$2)', [id, receiptNo]);
-      await m.query('UPDATE customers SET total_visits = total_visits + 1, total_spent = total_spent + $1, last_visit_at = now() WHERE id = $2',
-        [quote.total, customer!.id]);
+      await m.query(
+        'UPDATE customers SET total_visits = total_visits + 1, total_spent = total_spent + $1, last_visit_at = now(), loyalty_stamps = loyalty_stamps + $3 WHERE id = $2',
+        [quote.total, customer!.id, (earned ? 1 : 0) - used]);
+      const stamp = (change: number, kind: string, reason: string) => m.query(
+        'INSERT INTO loyalty_stamps (customer_id, transaction_id, change, kind, reason, by_user_id, by_name, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+        [customer!.id, id, change, kind, reason, actor.id, actor.name, at]);
+      if (used) await stamp(-used, 'redeem', `Free ${quote.loyaltyRewardName}`);
+      if (earned) await stamp(1, 'earn', '');
       await this.audit.log(actor, 'transactions', 'create', id, undefined,
-        { number, total: quote.total, customerDiscount: quote.customerDiscount, manualDiscount: quote.manualDiscount, manualReason, servedBy: served.name }, m);
-      return { id: id as string, created: true as const, receiptNo, customerName: customer!.name, total: quote.total, settings };
+        { number, total: quote.total, customerDiscount: quote.customerDiscount, manualDiscount: quote.manualDiscount, manualReason, servedBy: served.name,
+          ...(loyaltyOn ? { stampsUsed: used, stampEarned: earned, stampsAfter } : {}) }, m);
+      return { id: id as string, created: true as const, receiptNo, customerName: customer!.name, total: quote.total, settings, branchId };
     });
 
     if (result.created) {
       const { settings } = result;
       await this.notifier.push('transaction', 'Transaction completed',
-        `${result.receiptNo} for ${result.customerName}: ${formatMoney(result.total, settings.currency, settings.precision)}`, 'transactions.view');
+        `${result.receiptNo} for ${result.customerName}: ${formatMoney(result.total, settings.currency, settings.precision)}`, 'transactions.view', result.branchId);
     }
     return (await this.store.get(result.id))!;
   }
 
-  async list(q: FilterQuery) {
+  async list(actor: Actor, q: FilterQuery) {
     const { page, pageSize, skip } = pageOf(q);
     const { timezone } = await this.settings.get();
     const today = dayKey(new Date(), timezone);
@@ -212,7 +250,7 @@ export class BillingService {
     const where = {
       from: localToUtc(from, '00:00', timezone), until: localToUtc(addDays(to, 1), '00:00', timezone),
       staffUserId: q.staffUserId, servedById: q.servedById, method: q.method, status: q.status, serviceId: q.serviceId, dealId: q.dealId,
-      customerId: q.customerId, search: q.search?.trim() || undefined,
+      customerId: q.customerId, search: q.search?.trim() || undefined, branchIds: scopeOf(actor),
     };
     const [items, total] = await Promise.all([
       this.store.load(where, { limit: pageSize, offset: skip, ascending: q.order === 'asc' }), this.store.count(where),
@@ -224,6 +262,7 @@ export class BillingService {
   async open(actor: Actor, id: string): Promise<Transaction> {
     const tx = await this.store.get(id);
     if (!tx) throw new NotFoundException('Transaction not found.');
+    assertInScope(actor, tx.branchId, 'Transaction');
     if (!can(actor, 'transactions.view') && tx.staffUserId !== actor.id) throw new ForbiddenException('You can only open receipts you created.');
     return tx;
   }
@@ -239,50 +278,86 @@ export class BillingService {
     });
   }
 
+  /** The receipt picture was handed to WhatsApp for the customer. The portal cannot see whether it was sent. */
+  async sent(actor: Actor, id: string) {
+    const tx = await this.open(actor, id);
+    if (!tx.customerPhone) throw new BadRequestException('This customer has no phone number.');
+    return this.db.transaction(async (m) => {
+      await m.query("INSERT INTO receipt_prints (transaction_id, user_id, user_name, channel) VALUES ($1,$2,$3,'whatsapp')", [id, actor.id, actor.name]);
+      const [{ sent_count: sentCount }] = await m.query(
+        'UPDATE receipts SET sent_count = sent_count + 1 WHERE transaction_id = $1 RETURNING sent_count', [id]).then(([rows]) => rows);
+      await this.audit.log(actor, 'receipts', 'whatsapp', id, undefined, { sentCount, to: tx.customerPhone }, m);
+      return { sentCount };
+    });
+  }
+
+  /**
+   * A cancelled sale gives back the stamps it used and takes back the stamp it added. Stamps already spent since are
+   * not clawed back below zero. Refunds leave the stamps as they are.
+   */
+  private async reverseStamps(actor: Actor, id: string, customerId: string, number: string, at: Date, m: EntityManager) {
+    const [{ net }] = await m.query('SELECT coalesce(sum(change), 0)::int AS net FROM loyalty_stamps WHERE transaction_id = $1', [id]);
+    if (!net) return;
+    const [{ loyalty_stamps: balance }] = await m.query('SELECT loyalty_stamps FROM customers WHERE id = $1 FOR UPDATE', [customerId]);
+    const change = net > 0 ? -Math.min(net, balance) : -net;
+    if (!change) return;
+    await m.query('UPDATE customers SET loyalty_stamps = loyalty_stamps + $1 WHERE id = $2', [change, customerId]);
+    await m.query(
+      `INSERT INTO loyalty_stamps (customer_id, transaction_id, change, kind, reason, by_user_id, by_name, created_at)
+       VALUES ($1,$2,$3,'reverse',$4,$5,$6,$7)`, [customerId, id, change, `Sale ${number} cancelled`, actor.id, actor.name, at]);
+  }
+
   /** Lock the bill so two refunds cannot both pass the "enough left to refund" check. */
-  private async lockBill(id: string, m: EntityManager) {
-    const [row] = await m.query('SELECT status, total, refunded, customer_id, number FROM transactions WHERE id = $1 FOR UPDATE', [id]);
+  private async lockBill(actor: Actor, id: string, m: EntityManager) {
+    const [row] = await m.query('SELECT status, total, refunded, customer_id, number, branch_id FROM transactions WHERE id = $1 FOR UPDATE', [id]);
     if (!row) throw new NotFoundException('Transaction not found.');
-    return { status: row.status as Transaction['status'], total: Number(row.total), refunded: Number(row.refunded), customerId: row.customer_id as string, number: row.number as string };
+    assertInScope(actor, row.branch_id, 'Transaction');
+    return {
+      status: row.status as Transaction['status'], total: Number(row.total), refunded: Number(row.refunded),
+      customerId: row.customer_id as string, number: row.number as string, branchId: row.branch_id as string,
+    };
   }
 
   async refund(actor: Actor, id: string, dto: RefundDto) {
-    const number = await this.db.transaction(async (m) => {
-      const bill = await this.lockBill(id, m);
+    const bill = await this.db.transaction(async (m) => {
+      const bill = await this.lockBill(actor, id, m);
       if (bill.status === 'cancelled') throw new ConflictException('This transaction is cancelled.');
       if (dto.amount > bill.total - bill.refunded) throw new BadRequestException('The refund is larger than the amount still paid.');
       const repeat = await m.query(
         "SELECT 1 FROM refunds WHERE transaction_id = $1 AND amount = $2 AND reason = $3 AND by_user_id = $4 AND created_at > now() - interval '10 seconds'",
         [id, dto.amount, dto.reason, actor.id]);
       if (repeat.length) throw new ConflictException('This refund was just recorded.');
-      await m.query('INSERT INTO refunds (transaction_id, amount, reason, by_user_id, by_name) VALUES ($1,$2,$3,$4,$5)',
-        [id, dto.amount, dto.reason, actor.id, actor.name]);
+      const at = await drawerMoment(m);
+      await m.query('INSERT INTO refunds (transaction_id, amount, reason, by_user_id, by_name, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+        [id, dto.amount, dto.reason, actor.id, actor.name, at]);
       const refunded = bill.refunded + dto.amount;
       const status = refunded === bill.total ? 'refunded' : 'partially_refunded';
       await m.query('UPDATE transactions SET refunded = $1, status = $2 WHERE id = $3', [refunded, status, id]);
       await m.query('UPDATE payments SET status = $1 WHERE transaction_id = $2', [status, id]);
       await m.query('UPDATE customers SET total_spent = greatest(0, total_spent - $1) WHERE id = $2', [dto.amount, bill.customerId]);
       await this.audit.log(actor, 'transactions', 'refund', id, { refunded: bill.refunded, status: bill.status }, { refunded, status, amount: dto.amount, reason: dto.reason }, m);
-      return bill.number;
+      return bill;
     });
-    await this.notifier.push('admin', 'Refund recorded', `${number}, by ${actor.name}`, 'transactions.refund');
+    await this.notifier.push('admin', 'Refund recorded', `${bill.number}, by ${actor.name}`, 'transactions.refund', bill.branchId);
     return (await this.store.get(id))!;
   }
 
   async cancel(actor: Actor, id: string, dto: CancelDto) {
-    const number = await this.db.transaction(async (m) => {
-      const bill = await this.lockBill(id, m);
+    const bill = await this.db.transaction(async (m) => {
+      const bill = await this.lockBill(actor, id, m);
       if (bill.status !== 'completed') throw new ConflictException('Only a completed transaction with no refunds can be cancelled.');
-      await m.query("UPDATE transactions SET status = 'cancelled', cancel_reason = $1 WHERE id = $2", [dto.reason, id]);
+      const at = await drawerMoment(m);
+      await m.query("UPDATE transactions SET status = 'cancelled', cancel_reason = $1, cancelled_at = $3 WHERE id = $2", [dto.reason, id, at]);
       await m.query("UPDATE payments SET status = 'voided' WHERE transaction_id = $1", [id]);
       await m.query(
         `UPDATE customers SET total_visits = greatest(0, total_visits - 1), total_spent = greatest(0, total_spent - $1),
            last_visit_at = (SELECT max(created_at) FROM transactions WHERE customer_id = $2 AND status <> 'cancelled')
          WHERE id = $2`, [bill.total, bill.customerId]);
+      await this.reverseStamps(actor, id, bill.customerId, bill.number, at, m);
       await this.audit.log(actor, 'transactions', 'cancel', id, { status: bill.status }, { status: 'cancelled', reason: dto.reason }, m);
-      return bill.number;
+      return bill;
     });
-    await this.notifier.push('admin', 'Transaction cancelled', `${number}, by ${actor.name}`, 'transactions.refund');
+    await this.notifier.push('admin', 'Transaction cancelled', `${bill.number}, by ${actor.name}`, 'transactions.refund', bill.branchId);
     return (await this.store.get(id))!;
   }
 }
@@ -297,8 +372,9 @@ class BillingController {
 class TransactionsController {
   constructor(private readonly billing: BillingService) {}
   @Perms('transactions.create') @Post() create(@CurrentActor() a: Actor, @Body() dto: CreateTransactionDto) { return this.billing.create(a, dto); }
-  @Perms('transactions.view') @Get() list(@Query() q: FilterQuery) { return this.billing.list(q); }
+  @Perms('transactions.view') @Get() list(@CurrentActor() a: Actor, @Query() q: FilterQuery) { return this.billing.list(a, q); }
   @Perms('transactions.view', 'transactions.create') @Get(':id') get(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string) { return this.billing.open(a, id); }
+  @Perms('receipts.print') @Post(':id/whatsapp') @HttpCode(200) sent(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string) { return this.billing.sent(a, id); }
   @Perms('receipts.print') @Post(':id/print') @HttpCode(200) print(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string) { return this.billing.print(a, id); }
   @Perms('transactions.refund') @Post(':id/refund') @HttpCode(200) refund(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string, @Body() dto: RefundDto) { return this.billing.refund(a, id, dto); }
   @Perms('transactions.refund') @Post(':id/cancel') @HttpCode(200) cancel(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CancelDto) { return this.billing.cancel(a, id, dto); }

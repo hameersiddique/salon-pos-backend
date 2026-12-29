@@ -36,7 +36,7 @@ const SORTS = {
 
 export const toCustomer = (c: CustomerRow): Customer => ({
   id: c.id, name: c.name, phone: c.phone, status: c.status, notes: c.notes, totalVisits: c.totalVisits,
-  totalSpent: c.totalSpent, lastVisitAt: c.lastVisitAt?.toISOString() ?? null, createdAt: c.createdAt.toISOString(),
+  totalSpent: c.totalSpent, stamps: c.loyaltyStamps, lastVisitAt: c.lastVisitAt?.toISOString() ?? null, createdAt: c.createdAt.toISOString(),
 });
 
 @Injectable()
@@ -75,12 +75,15 @@ export class CustomersService {
     return { items: rows.map(toCustomer), total, page, pageSize };
   }
 
-  async lookup(input: string) {
+  /** Customers are shared by every branch; their bills are shown from the branches this person works at. */
+  private mine = (actor: Actor) => actor.branches.map((b) => b.id);
+
+  async lookup(actor: Actor, input: string) {
     const phone = await this.phoneOf(input);
     const row = await this.db.getRepository(CustomerRow).findOneBy({ phone });
     return {
       phone, customer: row ? toCustomer(row) : null,
-      transactions: row ? await this.store.load({ customerId: row.id }, { limit: 10 }) : [],
+      transactions: row ? await this.store.load({ customerId: row.id, branchIds: this.mine(actor) }, { limit: 10 }) : [],
     };
   }
 
@@ -112,9 +115,9 @@ export class CustomersService {
     return after;
   }
 
-  async history(id: string) {
+  async history(actor: Actor, id: string) {
     const customer = await this.find(id);
-    return { customer, transactions: await this.store.load({ customerId: id }) };
+    return { customer, transactions: await this.store.load({ customerId: id, branchIds: this.mine(actor) }) };
   }
 }
 
@@ -122,9 +125,9 @@ export class CustomersService {
 class CustomersController {
   constructor(private readonly customers: CustomersService) {}
   @Perms('customers.view') @Get() list(@Query() q: CustomerQuery) { return this.customers.list(q); }
-  @Perms('customers.view', 'transactions.create') @Get('lookup') lookup(@Query() q: LookupQuery) { return this.customers.lookup(q.phone); }
+  @Perms('customers.view', 'transactions.create') @Get('lookup') lookup(@CurrentActor() a: Actor, @Query() q: LookupQuery) { return this.customers.lookup(a, q.phone); }
   @Perms('customers.create') @Post() create(@CurrentActor() a: Actor, @Body() dto: CreateCustomerDto) { return this.customers.create(a, dto); }
-  @Perms('customers.view') @Get(':id') get(@Param('id', ParseUUIDPipe) id: string) { return this.customers.history(id); }
+  @Perms('customers.view') @Get(':id') get(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string) { return this.customers.history(a, id); }
   @Perms('customers.update') @Patch(':id') update(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateCustomerDto) { return this.customers.update(a, id, dto); }
 }
 

@@ -67,7 +67,7 @@ export class AuthService {
 
   private async publicUser(userId: string) {
     const user = await loadAccess(this.db, userId);
-    return user && { user: { id: user.id, name: user.name, email: user.email, isSuperAdmin: user.isSuperAdmin, staffId: user.staffId, permissions: user.permissions } };
+    return user && { user: { id: user.id, name: user.name, email: user.email, isSuperAdmin: user.isSuperAdmin, staffId: user.staffId, permissions: user.permissions, branches: user.branches, allBranches: user.allBranches } };
   }
 
   async login(dto: LoginDto, ip: string, userAgent: string, res: Response) {
@@ -200,7 +200,7 @@ class AuthController {
 
   @SignedIn() @Get('me')
   me(@CurrentActor() a: Actor) {
-    return { user: { id: a.id, name: a.name, email: a.email, isSuperAdmin: a.isSuperAdmin, staffId: a.staffId, permissions: a.permissions } };
+    return { user: { id: a.id, name: a.name, email: a.email, isSuperAdmin: a.isSuperAdmin, staffId: a.staffId, permissions: a.permissions, branches: a.branches, allBranches: a.allBranches } };
   }
 
   @SignedIn() @Throttle(loginLimit) @Post('change-password') @HttpCode(200)

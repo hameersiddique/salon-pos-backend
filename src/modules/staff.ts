@@ -6,6 +6,7 @@ import { Transform, Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEmail, IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, MaxLength, Min, Max, MinLength, ValidateBy, ValidateNested } from 'class-validator';
 import { DataSource, type EntityManager } from 'typeorm';
 import { CurrentActor, Perms, type Actor } from '../common/auth';
+import { scopeOf } from '../common/branch';
 import { DateField, isSafeImage, isSafeImageUpTo, MAX_AMOUNT, Trim } from '../common/http';
 import { Audit } from '../common/shared';
 import { ALL_PERMISSIONS, can, effectivePermissions } from '../core/permissions';
@@ -42,6 +43,8 @@ class StaffDto {
   @IsOptional() @IsArray() @ArrayMaxSize(50) @IsUUID('all', { each: true }) roleIds?: string[];
   @IsOptional() @IsArray() @ArrayMaxSize(200) @IsIn(ALL_PERMISSIONS, { each: true }) grants?: string[];
   @IsOptional() @IsArray() @ArrayMaxSize(200) @IsIn(ALL_PERMISSIONS, { each: true }) denies?: string[];
+  /** The branches they work at. Left out when creating: the branch chosen at the top of the screen. */
+  @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(50) @IsUUID('all', { each: true }) branchIds?: string[];
 }
 class UpdateStaffDto extends PartialType(StaffDto) {}
 class DocumentDto {
@@ -86,6 +89,7 @@ export class StaffService {
     const users = await m.find(User);
     const roles = await m.find(StaffRole);
     const overrides = await m.find(UserPermission);
+    const branches: { staff_id: string; branch_id: string }[] = await m.query('SELECT staff_id, branch_id FROM staff_branches');
     const documents: { staff_id: string; kind: StaffDocumentKind }[] = await m.query('SELECT staff_id, kind FROM staff_documents');
     const has = (id: string, kind: StaffDocumentKind) => documents.some((d) => d.staff_id === id && d.kind === kind);
     return rows.map((s) => ({
@@ -96,14 +100,33 @@ export class StaffService {
       roleIds: roles.filter((r) => r.staffId === s.id).map((r) => r.roleId),
       grants: overrides.filter((o) => o.staffId === s.id && o.effect === 'allow').map((o) => o.permissionKey),
       denies: overrides.filter((o) => o.staffId === s.id && o.effect === 'deny').map((o) => o.permissionKey),
+      branchIds: branches.filter((b) => b.staff_id === s.id).map((b) => b.branch_id),
       createdAt: s.createdAt.toISOString(),
     }));
   }
 
-  private async find(id: string, m: EntityManager = this.db.manager): Promise<Staff> {
+  private async find(id: string, m: EntityManager = this.db.manager, actor?: Actor): Promise<Staff> {
     const found = (await this.all(m)).find((s) => s.id === id);
-    if (!found) throw new NotFoundException('Staff member not found.');
+    if (!found || (actor && !this.visible(actor, found))) throw new NotFoundException('Staff member not found.');
     return found;
+  }
+
+  /** People see the staff of their own branches; those with every branch see everyone. */
+  private visible(actor: Actor, s: Staff) {
+    return actor.allBranches || s.branchIds.some((id) => actor.branches.some((b) => b.id === id));
+  }
+
+  /**
+   * Saves where someone works. Branches the editor cannot see are left as they were, and a person cannot be placed
+   * in a branch the editor does not work in.
+   */
+  private async saveBranches(actor: Actor, m: EntityManager, staffId: string, wanted: string[], before: string[]) {
+    const mine = new Set(actor.branches.map((b) => b.id));
+    if (wanted.some((id) => !mine.has(id))) throw new BadRequestException('You can only choose branches you work at.');
+    const next = [...new Set([...before.filter((id) => !mine.has(id)), ...wanted])];
+    if (!next.length) throw new BadRequestException('Choose at least one branch.');
+    await m.query('DELETE FROM staff_branches WHERE staff_id = $1', [staffId]);
+    for (const branchId of next) await m.query('INSERT INTO staff_branches (staff_id, branch_id) VALUES ($1,$2)', [staffId, branchId]);
   }
 
   private async rolePermissions(roleIds: string[], m: EntityManager): Promise<string[]> {
@@ -137,8 +160,20 @@ export class StaffService {
     return can(actor, 'staff.update') ? s : { ...s, salary: null, cnic: maskCnic(s.cnic) };
   }
 
+  /** Staff of the chosen branch, or of every branch the person can see. */
+  async scoped(actor: Actor, m: EntityManager = this.db.manager) {
+    const scope = scopeOf(actor);
+    return (await this.all(m)).filter((s) => s.branchIds.some((id) => scope.includes(id)));
+  }
+
+  /** May this person look at that staff member's records? */
+  async canSee(actor: Actor, staffId: string, m: EntityManager = this.db.manager) {
+    const [row] = await m.query('SELECT 1 FROM staff_branches WHERE staff_id = $1 AND branch_id = ANY($2) LIMIT 1', [staffId, actor.branches.map((b) => b.id)]);
+    return !!row || actor.allBranches;
+  }
+
   list(actor: Actor) {
-    return this.all().then((list) => list.map((s) => this.shown(actor, s)));
+    return this.scoped(actor).then((list) => list.map((s) => this.shown(actor, s)));
   }
 
   private async assertCnicFree(cnic: string, exceptId: string | null, m: EntityManager) {
@@ -146,9 +181,11 @@ export class StaffService {
     if (clash) throw new ConflictException(`${clash.name} is already registered with this CNIC.`);
   }
 
-  async options() {
+  /** Names for pick lists: the staff of the chosen branch (or of all the person's branches). */
+  async options(actor: Actor) {
     const [staff, users] = await Promise.all([
-      this.db.query(`SELECT id, name FROM staff WHERE status = 'active' ORDER BY name`),
+      this.db.query(`SELECT id, name FROM staff s WHERE status = 'active'
+        AND EXISTS (SELECT 1 FROM staff_branches sb WHERE sb.staff_id = s.id AND sb.branch_id = ANY($1)) ORDER BY name`, [scopeOf(actor)]),
       this.db.query('SELECT id, name FROM users ORDER BY name'),
     ]);
     return { staff, users };
@@ -167,6 +204,9 @@ export class StaffService {
       });
       const id = identifiers[0].id as string;
       await this.saveAccess(m, id, roleIds, grants, dto.denies ?? []);
+      const home = dto.branchIds ?? (actor.branch ? [actor.branch] : actor.branches.length === 1 ? [actor.branches[0].id] : []);
+      if (!home.length) throw new BadRequestException('Choose the branches this person works at.');
+      await this.saveBranches(actor, m, id, home, []);
       await this.audit.log(actor, 'staff', 'create', id, undefined, { ...dto }, m);
       return this.shown(actor, await this.find(id, m));
     });
@@ -174,16 +214,18 @@ export class StaffService {
 
   update(actor: Actor, id: string, dto: UpdateStaffDto) {
     return this.db.transaction(async (m) => {
-      const before = await this.find(id, m);
+      const before = await this.find(id, m, actor);
       await this.assertMayManage(actor, before, m);
       const roleIds = dto.roleIds ?? before.roleIds;
       const grants = dto.grants ?? before.grants;
       const denies = dto.denies ?? before.denies;
       const accessChanged = !sameSet(roleIds, before.roleIds) || !sameSet(grants, before.grants) || !sameSet(denies, before.denies);
       const own = before.userId === actor.id;
-      if (own && !actor.isSuperAdmin && (accessChanged || (dto.status && dto.status !== before.status))) {
+      const branchesChanged = !!dto.branchIds && !sameSet(dto.branchIds, before.branchIds);
+      if (own && !actor.isSuperAdmin && (accessChanged || branchesChanged || (dto.status && dto.status !== before.status))) {
         throw new ForbiddenException('You cannot change your own access.');
       }
+      if (branchesChanged) await this.saveBranches(actor, m, id, dto.branchIds!, before.branchIds);
       if (accessChanged) {
         assertMayGrant(actor, [...(await this.rolePermissions(roleIds, m)), ...grants]);
         await this.saveAccess(m, id, roleIds, grants, denies);
@@ -221,7 +263,7 @@ export class StaffService {
   }
 
   private async target(actor: Actor, id: string, m: EntityManager) {
-    const staff = await this.find(id, m);
+    const staff = await this.find(id, m, actor);
     if (staff.userId === actor.id && !actor.isSuperAdmin) throw new ForbiddenException('You cannot change your own access.');
     await this.assertMayManage(actor, staff, m);
     return staff;
@@ -263,7 +305,7 @@ export class StaffService {
   }
 
   async activity(actor: Actor, id: string) {
-    const staff = await this.find(id);
+    const staff = await this.find(id, undefined, actor);
     await this.assertMayManage(actor, staff, this.db.manager);
     const rows = await this.db.query(
       `SELECT id::text, created_at, user_name, module, action, record_id, ip FROM audit_logs
@@ -273,7 +315,7 @@ export class StaffService {
 
   // ---- CNIC card images: kept apart from the profile so staff lists stay small ----
   async document(actor: Actor, id: string, kind: StaffDocumentKind) {
-    const staff = await this.find(id);
+    const staff = await this.find(id, undefined, actor);
     await this.assertMayManage(actor, staff, this.db.manager);
     const row = await this.db.getRepository(StaffDocument).findOneBy({ staffId: id, kind });
     if (!row) throw new NotFoundException('No image has been uploaded.');
@@ -282,7 +324,7 @@ export class StaffService {
 
   saveDocument(actor: Actor, id: string, kind: StaffDocumentKind, dto: DocumentDto) {
     return this.db.transaction(async (m) => {
-      const staff = await this.find(id, m);
+      const staff = await this.find(id, m, actor);
       await this.assertMayManage(actor, staff, m);
       const replaced = kind === 'cnic_front' ? staff.hasCnicFront : staff.hasCnicBack;
       await m.query(
@@ -297,7 +339,7 @@ export class StaffService {
 
   removeDocument(actor: Actor, id: string, kind: StaffDocumentKind) {
     return this.db.transaction(async (m) => {
-      const staff = await this.find(id, m);
+      const staff = await this.find(id, m, actor);
       await this.assertMayManage(actor, staff, m);
       await m.delete(StaffDocument, { staffId: id, kind });
       await this.audit.log(actor, 'staff', 'document_removed', id, undefined, { kind }, m);
@@ -352,7 +394,7 @@ class StaffController {
 
   /** Names only, for filter lists. */
   @Perms('dashboard.view', 'reports.view', 'attendance.view', 'attendance.manage', 'transactions.view', 'transactions.create', 'staff.view', 'devices.manage') @Get('options')
-  options() { return this.staff.options(); }
+  options(@CurrentActor() actor: Actor) { return this.staff.options(actor); }
 
   @Perms('staff.create') @Post()
   create(@CurrentActor() actor: Actor, @Body() dto: StaffDto) { return this.staff.create(actor, dto); }

@@ -104,7 +104,7 @@ describe('served by', () => {
   const items = () => [{ type: 'service', id: cat.haircut.id, quantity: 1 }];
 
   it('defaults to the person billing, can be another staff member, and is kept apart from the creator', async () => {
-    const cashier = await t.staff(admin, ['transactions.create'], { name: 'Cashier Kamran' });
+    const cashier = await t.staff(admin, ['transactions.create', 'transactions.served_by'], { name: 'Cashier Kamran' });
     const barber = await admin.ok('POST', 'staff', profile({ name: 'Barber Bilal' }));
     expect((await cashier.ok('GET', 'staff/options')).staff.map((s) => s.name)).toContain('Barber Bilal');
 
@@ -120,6 +120,21 @@ describe('served by', () => {
     expect((await admin.ok('GET', `dashboard?servedById=${barber.id}`)).kpis.transactions).toBe(1);
     const report = await admin.ok('GET', 'reports/staff_revenue');
     expect(report.rows.find((r) => r.staff === 'Barber Bilal')).toMatchObject({ count: 1 });
+  });
+
+  it('can only be changed with permission', async () => {
+    const biller = await t.staff(admin, ['transactions.create'], { name: 'Biller Only' });
+    const barber = await admin.ok('POST', 'staff', profile({ name: 'Not Mine' }));
+    const customer = await newCustomer(admin);
+    const quote = await biller.ok('POST', 'billing/quote', { customerId: customer.id, items: items() });
+    const body = { customerId: customer.id, items: items(), paymentMethod: 'cash', expectedTotal: quote.total };
+    const refused = await biller.post('transactions', { ...body, idempotencyKey: uuid(), servedByStaffId: barber.id });
+    expect(refused.status).toBe(403);
+    expect((await biller.post('transactions', { ...body, idempotencyKey: uuid(), servedByStaffId: null })).status).toBe(403);
+    // Naming themselves, or leaving it out, is always allowed.
+    const own = await biller.ok('POST', 'transactions', { ...body, idempotencyKey: uuid(), servedByStaffId: biller.staffId });
+    expect(own.servedByName).toBe('Biller Only');
+    expect((await sell(biller, customer, items())).servedByName).toBe('Biller Only');
   });
 
   it('must be an active staff member, and is part of the retried request', async () => {

@@ -22,6 +22,9 @@ import { BiometricModule } from './modules/biometric';
 import { CatalogModule } from './modules/catalog';
 import { CustomersModule } from './modules/customers';
 import { InsightsModule } from './modules/insights';
+import { CashModule } from './modules/cash';
+import { LoyaltyModule } from './modules/loyalty';
+import { BranchesModule } from './modules/branches';
 import { OperationsModule } from './modules/operations';
 import { StaffModule } from './modules/staff';
 import { SystemModule } from './modules/system';
@@ -52,7 +55,7 @@ class AppModule {
         JwtModule.register({ global: true }),
         ThrottlerModule.forRoot([{ ttl: 60_000, limit: config.requestLimitPerMinute }]),
         SharedModule, TransactionStoreModule, AuthModule, StaffModule, CatalogModule, CustomersModule, BillingModule,
-        AttendanceModule, BiometricModule, InsightsModule, OperationsModule, SystemModule,
+        AttendanceModule, BiometricModule, InsightsModule, OperationsModule, CashModule, LoyaltyModule, BranchesModule, SystemModule,
       ],
       providers: [
         { provide: CONFIG, useValue: config },

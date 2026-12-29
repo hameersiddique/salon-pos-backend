@@ -9,10 +9,16 @@ import type { Request } from 'express';
 import { DataSource } from 'typeorm';
 import { CONFIG, type Config } from '../config';
 import { ALL_PERMISSIONS, can, effectivePermissions } from '../core/permissions';
+import type { BranchSummary } from '../core/types';
 
 export type Actor = {
   id: string; name: string; email: string; isSuperAdmin: boolean; permissions: string[];
   staffId: string | null; ip: string; family: string;
+  /** Branches this person may see: every branch with "branches.all", otherwise the ones they are assigned to. */
+  branches: BranchSummary[];
+  allBranches: boolean;
+  /** The branch chosen for this request (the X-Branch-Id header), or the only one they have. Null means all of theirs. */
+  branch: string | null;
 };
 
 export const Public = () => SetMetadata('access', 'public');
@@ -41,7 +47,7 @@ export function require_(actor: Actor, permission: string, message = 'You do not
 }
 
 /** Current rights are read from the database, so a change applies to the very next request. */
-export async function loadAccess(db: DataSource, userId: string): Promise<Omit<Actor, 'ip' | 'family'> | null> {
+export async function loadAccess(db: DataSource, userId: string): Promise<Omit<Actor, 'ip' | 'family' | 'branch'> | null> {
   const [row] = await db.query(
     `SELECT u.id, u.name, u.email, u.is_super_admin, u.staff_id, s.status, s.portal_enabled,
        ARRAY(SELECT rp.permission_key FROM staff_roles sr JOIN role_permissions rp ON rp.role_id = sr.role_id WHERE sr.staff_id = s.id) AS role_perms,
@@ -50,10 +56,28 @@ export async function loadAccess(db: DataSource, userId: string): Promise<Omit<A
      FROM users u LEFT JOIN staff s ON s.id = u.staff_id WHERE u.id = $1`, [userId]);
   if (!row) return null;
   if (!row.is_super_admin && (!row.portal_enabled || row.status !== 'active')) return null;
+  const permissions = row.is_super_admin ? ALL_PERMISSIONS : effectivePermissions(row.role_perms, row.grants, row.denies);
+  const allBranches = row.is_super_admin || permissions.includes('branches.all');
+  const branches: BranchSummary[] = await db.query(
+    `SELECT b.id, b.name, b.active FROM branches b
+     WHERE $1 OR b.id IN (SELECT branch_id FROM staff_branches WHERE staff_id = $2) ORDER BY b.position, lower(b.name)`,
+    [allBranches, row.staff_id]);
   return {
     id: row.id, name: row.name, email: row.email, isSuperAdmin: row.is_super_admin, staffId: row.staff_id,
-    permissions: row.is_super_admin ? ALL_PERMISSIONS : effectivePermissions(row.role_perms, row.grants, row.denies),
+    permissions, branches, allBranches,
   };
+}
+
+/**
+ * The branch a request works in: the one asked for, if the person works there, otherwise the only one they have.
+ * A branch they do not work at (left over from someone else on the same computer, or one they were taken off) is
+ * ignored rather than refused, so it can never lock anyone out; it never widens what they can see.
+ */
+function chosenBranch(branches: BranchSummary[], header: string | string[] | undefined): string | null {
+  const asked = typeof header === 'string' ? header.trim() : '';
+  if (asked && asked !== 'all' && branches.some((b) => b.id === asked)) return asked;
+  const open = branches.filter((b) => b.active);
+  return asked !== 'all' && open.length === 1 && branches.length === 1 ? open[0].id : null;
 }
 
 @Injectable()
@@ -90,7 +114,7 @@ export class AccessGuard implements CanActivate {
       [claims.fam, claims.sub]);
     const user = live ? await loadAccess(this.db, claims.sub) : null;
     if (!user) throw new UnauthorizedException('Please sign in.');
-    req.actor = { ...user, ip: req.clientIp, family: claims.fam };
+    req.actor = { ...user, ip: req.clientIp, family: claims.fam, branch: chosenBranch(user.branches, req.headers['x-branch-id']) };
 
     if (access === 'signed-in') return true;
     if (Array.isArray(access) && access.some((p) => can(req.actor!, p))) return true;

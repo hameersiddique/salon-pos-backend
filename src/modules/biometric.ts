@@ -8,6 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Request } from 'express';
 import { DataSource, type EntityManager } from 'typeorm';
 import { CurrentActor, DeviceRoute, Perms, Public, type Actor } from '../common/auth';
+import { scopeOf, workingBranch } from '../common/branch';
 import { Raw, Trim } from '../common/http';
 import { Audit, Notifier, SettingsStore } from '../common/shared';
 import { CONFIG, type Config } from '../config';
@@ -27,10 +28,13 @@ class CreateDeviceDto {
   @Trim() @IsString() @MinLength(1) @MaxLength(80) name: string;
   @IsIn(['generic', 'zkteco', 'simulator']) type: Device['type'];
   @Trim() @Matches(/^[A-Za-z0-9_\-.:]{1,64}$/, { message: 'Serial number may contain letters, digits, - _ . and :' }) serialNumber: string;
+  /** The branch the device hangs in. Defaults to the branch chosen at the top of the screen. */
+  @IsOptional() @IsUUID() branchId?: string;
 }
 class UpdateDeviceDto {
   @IsOptional() @Trim() @IsString() @MinLength(1) @MaxLength(80) name?: string;
   @IsOptional() @IsBoolean() active?: boolean;
+  @IsOptional() @IsUUID() branchId?: string;
 }
 class MappingDto {
   @IsUUID() staffId: string;
@@ -45,7 +49,7 @@ class EventsDto {
   @IsArray() @ArrayMinSize(1) @ArrayMaxSize(500) @ValidateNested({ each: true }) @Type(() => EventDto) events: EventDto[];
 }
 
-type DeviceRecord = { id: string; name: string; type: Device['type']; serial_number: string; active: boolean; offline_notified: boolean };
+type DeviceRecord = { id: string; name: string; type: Device['type']; serial_number: string; active: boolean; offline_notified: boolean; branch_id: string };
 type Incoming = { deviceUserId: string; at: Date };
 
 @Injectable()
@@ -66,76 +70,88 @@ export class BiometricService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** At most one warning of a kind every ten minutes, so a stray device cannot flood the screen. */
-  private async warn(key: string, title: string, body: string) {
+  private async warn(key: string, title: string, body: string, branchId: string | null = null) {
     const now = Date.now();
     if (now - (this.warned.get(key) ?? 0) < 10 * 60_000) return;
     if (this.warned.size > 500) this.warned.clear();
     this.warned.set(key, now);
-    await this.notifier.push('device', title, body, 'devices.manage');
+    await this.notifier.push('device', title, body, 'devices.manage', branchId);
   }
 
   async checkOffline() {
     const [rows] = await this.db.query(
       `UPDATE biometric_devices SET offline_notified = true
-       WHERE active AND type <> 'simulator' AND NOT offline_notified AND last_seen_at < $1 RETURNING name`,
+       WHERE active AND type <> 'simulator' AND NOT offline_notified AND last_seen_at < $1 RETURNING name, branch_id`,
       [new Date(Date.now() - OFFLINE_AFTER_MS)]);
-    for (const device of rows) await this.notifier.push('device', 'Fingerprint device disconnected', device.name, 'devices.manage');
+    for (const device of rows) await this.notifier.push('device', 'Fingerprint device disconnected', device.name, 'devices.manage', device.branch_id);
   }
 
   private async seen(device: DeviceRecord) {
     await this.db.query('UPDATE biometric_devices SET last_seen_at = now(), offline_notified = false WHERE id = $1', [device.id]);
-    if (device.offline_notified) await this.notifier.push('device', 'Fingerprint device reconnected', device.name, 'devices.manage');
+    if (device.offline_notified) await this.notifier.push('device', 'Fingerprint device reconnected', device.name, 'devices.manage', device.branch_id);
   }
 
   // ---- Administration ----
-  async list(id?: string): Promise<Device[]> {
+  async list(actor: Actor, id?: string): Promise<Device[]> {
     const rows = await this.db.query(
-      `SELECT d.id, d.name, d.type, d.serial_number, d.active, d.last_seen_at,
+      `SELECT d.id, d.name, d.type, d.serial_number, d.active, d.last_seen_at, d.branch_id, br.name AS branch_name,
          (SELECT count(*)::int FROM biometric_identifiers b WHERE b.device_id = d.id) AS mappings
-       FROM biometric_devices d ${id ? 'WHERE d.id = $1' : ''} ORDER BY d.created_at`, id ? [id] : []);
+       FROM biometric_devices d JOIN branches br ON br.id = d.branch_id
+       WHERE d.branch_id = ANY($1) ${id ? 'AND d.id = $2' : ''} ORDER BY br.position, d.created_at`, id ? [scopeOf(actor), id] : [scopeOf(actor)]);
     return rows.map((d: any) => ({
-      id: d.id, name: d.name, type: d.type, serialNumber: d.serial_number, active: d.active,
+      id: d.id, name: d.name, type: d.type, serialNumber: d.serial_number, active: d.active, branchId: d.branch_id, branchName: d.branch_name,
       lastSeenAt: d.last_seen_at?.toISOString() ?? null, mappingCount: d.mappings,
       online: d.active && (d.type === 'simulator' || (!!d.last_seen_at && Date.now() - d.last_seen_at.getTime() < OFFLINE_AFTER_MS)),
     }));
   }
 
-  private async find(id: string): Promise<Device> {
-    const [device] = await this.list(id);
+  private async find(actor: Actor, id: string): Promise<Device> {
+    // Any of the person's branches, not only the chosen one, so a device can be moved between them.
+    const [device] = await this.list({ ...actor, branch: null }, id);
     if (!device) throw new NotFoundException('Device not found.');
     return device;
   }
 
   async create(actor: Actor, dto: CreateDeviceDto) {
+    const branchId = dto.branchId ? this.ownBranch(actor, dto.branchId) : workingBranch(actor);
     const apiKey = newKey();
     const rows = await this.db.query(
-      'INSERT INTO biometric_devices (name, type, serial_number, api_key_hash) VALUES ($1,$2,$3,$4) ON CONFLICT (serial_number) DO NOTHING RETURNING id',
-      [dto.name, dto.type, dto.serialNumber, sha256(apiKey)]);
+      `INSERT INTO biometric_devices (name, type, serial_number, api_key_hash, branch_id) VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT (serial_number) DO NOTHING RETURNING id`,
+      [dto.name, dto.type, dto.serialNumber, sha256(apiKey), branchId]);
     if (!rows.length) throw new ConflictException('A device with this serial number exists.');
-    const device = await this.find(rows[0].id);
+    const device = await this.find(actor, rows[0].id);
     await this.audit.log(actor, 'devices', 'create', device.id, undefined, device);
     return { ...device, apiKey };
   }
 
+  private ownBranch(actor: Actor, branchId: string) {
+    if (!actor.branches.some((b) => b.id === branchId)) throw new BadRequestException('You can only choose branches you work at.');
+    return branchId;
+  }
+
   async update(actor: Actor, id: string, dto: UpdateDeviceDto) {
-    const before = await this.find(id);
-    await this.db.query('UPDATE biometric_devices SET name = $1, active = $2, offline_notified = false, last_seen_at = CASE WHEN $2 THEN last_seen_at END WHERE id = $3',
-      [dto.name ?? before.name, dto.active ?? before.active, id]);
-    const after = await this.find(id);
+    const before = await this.find(actor, id);
+    const branchId = dto.branchId ? this.ownBranch(actor, dto.branchId) : before.branchId;
+    await this.db.query(
+      `UPDATE biometric_devices SET name = $1, active = $2, offline_notified = false, last_seen_at = CASE WHEN $2 THEN last_seen_at END, branch_id = $4
+       WHERE id = $3`,
+      [dto.name ?? before.name, dto.active ?? before.active, id, branchId]);
+    const after = await this.find(actor, id);
     await this.audit.log(actor, 'devices', 'update', id, before, after);
     return after;
   }
 
   async rotateKey(actor: Actor, id: string) {
-    await this.find(id);
+    await this.find(actor, id);
     const apiKey = newKey();
     await this.db.query('UPDATE biometric_devices SET api_key_hash = $1 WHERE id = $2', [sha256(apiKey), id]);
     await this.audit.log(actor, 'devices', 'rotate_key', id);
     return { id, apiKey };
   }
 
-  async mappings(id: string) {
-    await this.find(id);
+  async mappings(actor: Actor, id: string) {
+    await this.find(actor, id);
     return this.db.query(
       `SELECT b.id, b.device_user_id AS "deviceUserId", b.staff_id AS "staffId", s.name AS "staffName"
        FROM biometric_identifiers b JOIN staff s ON s.id = b.staff_id WHERE b.device_id = $1 ORDER BY s.name`, [id]);
@@ -151,7 +167,7 @@ export class BiometricService implements OnModuleInit, OnModuleDestroy {
   }
 
   async map(actor: Actor, id: string, dto: MappingDto) {
-    const device = await this.find(id);
+    const device = await this.find(actor, id);
     if (device.type === 'zkteco' && !/^\d{1,9}$/.test(dto.deviceUserId)) throw new BadRequestException('A ZKTeco user number is digits only.');
     const [person] = await this.db.query('SELECT name FROM staff WHERE id = $1', [dto.staffId]);
     if (!person) throw new NotFoundException('Staff member not found.');
@@ -166,7 +182,7 @@ export class BiometricService implements OnModuleInit, OnModuleDestroy {
   }
 
   async unmap(actor: Actor, id: string, mappingId: string) {
-    const device = await this.find(id);
+    const device = await this.find(actor, id);
     const [rows] = await this.db.query('DELETE FROM biometric_identifiers WHERE id = $1 AND device_id = $2 RETURNING device_user_id, staff_id', [mappingId, id]);
     if (!rows.length) throw new NotFoundException('Link not found.');
     if (device.type === 'zkteco') await this.queue(id, `DATA DELETE USERINFO PIN=${rows[0].device_user_id}`);
@@ -175,9 +191,9 @@ export class BiometricService implements OnModuleInit, OnModuleDestroy {
   }
 
   async sync(actor: Actor, id: string) {
-    const device = await this.find(id);
+    const device = await this.find(actor, id);
     if (device.type !== 'zkteco') return { queued: 0 };
-    const mappings: { deviceUserId: string; staffName: string }[] = await this.mappings(id);
+    const mappings: { deviceUserId: string; staffName: string }[] = await this.mappings(actor, id);
     for (const mapping of mappings) await this.queue(id, this.userCommand(mapping.deviceUserId, mapping.staffName));
     await this.audit.log(actor, 'devices', 'sync', id, undefined, { queued: mappings.length });
     return { queued: mappings.length };
@@ -210,7 +226,7 @@ export class BiometricService implements OnModuleInit, OnModuleDestroy {
       const age = Date.now() - event.at.getTime();
       if (age > MAX_EVENT_AGE_MS) { results.push({ ...result, outcome: 'too_old' }); continue; }
       if (-age > MAX_CLOCK_AHEAD_MS) {
-        await this.warn(`clock:${device.id}`, 'Check the fingerprint device clock', `${device.name} sent a time in the future.`);
+        await this.warn(`clock:${device.id}`, 'Check the fingerprint device clock', `${device.name} sent a time in the future.`, device.branch_id);
         results.push({ ...result, outcome: 'in_future' });
         continue;
       }
@@ -221,14 +237,14 @@ export class BiometricService implements OnModuleInit, OnModuleDestroy {
           [device.id, event.deviceUserId, event.at]);
         if (!fresh.length) return { outcome: 'duplicate' };
         const [link] = await m.query('SELECT staff_id FROM biometric_identifiers WHERE device_id = $1 AND device_user_id = $2', [device.id, event.deviceUserId]);
-        const scan = link ? await this.attendance.scan(m, link.staff_id, 'biometric', device.name, event.at) : undefined;
+        const scan = link ? await this.attendance.scan(m, link.staff_id, 'biometric', device.name, event.at, device.branch_id) : undefined;
         const outcome = scan?.outcome ?? 'unknown_user';
         await m.query('UPDATE biometric_events SET outcome = $1 WHERE id = $2', [outcome, fresh[0].id]);
         return { outcome, scan };
       });
       if (saved.scan) await this.attendance.announce(saved.scan);
       if (saved.outcome === 'unknown_user') {
-        await this.warn(`user:${device.id}:${event.deviceUserId}`, 'Unrecognised fingerprint user', `${device.name}: user number ${event.deviceUserId} is not linked to any staff member.`);
+        await this.warn(`user:${device.id}:${event.deviceUserId}`, 'Unrecognised fingerprint user', `${device.name}: user number ${event.deviceUserId} is not linked to any staff member.`, device.branch_id);
       }
       results.push({ ...result, outcome: saved.outcome, staffName: saved.scan?.staffName });
     }
@@ -282,7 +298,7 @@ export class BiometricService implements OnModuleInit, OnModuleDestroy {
       const code = values.get('Return');
       if (!Number.isInteger(id) || id <= 0 || id > 2_147_483_647 || code === null) continue;
       const [rows] = await this.db.query('UPDATE device_commands SET result = $1 WHERE id = $2 AND device_id = $3 RETURNING id', [code.slice(0, 20), id, device.id]);
-      if (rows.length && Number(code) < 0) await this.warn(`sync:${device.id}`, 'Staff sync to fingerprint device failed', `${device.name} returned code ${code.slice(0, 20)}.`);
+      if (rows.length && Number(code) < 0) await this.warn(`sync:${device.id}`, 'Staff sync to fingerprint device failed', `${device.name} returned code ${code.slice(0, 20)}.`, device.branch_id);
     }
     return 'OK';
   }
@@ -291,12 +307,12 @@ export class BiometricService implements OnModuleInit, OnModuleDestroy {
 @Controller('devices')
 class DevicesController {
   constructor(private readonly biometric: BiometricService) {}
-  @Perms('devices.manage') @Get() list() { return this.biometric.list(); }
+  @Perms('devices.manage') @Get() list(@CurrentActor() a: Actor) { return this.biometric.list(a); }
   @Perms('devices.manage') @Post() create(@CurrentActor() a: Actor, @Body() dto: CreateDeviceDto) { return this.biometric.create(a, dto); }
   @Perms('devices.manage') @Patch(':id') update(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateDeviceDto) { return this.biometric.update(a, id, dto); }
   @Perms('devices.manage') @Post(':id/rotate-key') @HttpCode(200) rotate(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string) { return this.biometric.rotateKey(a, id); }
   @Perms('devices.manage') @Post(':id/sync') @HttpCode(200) sync(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string) { return this.biometric.sync(a, id); }
-  @Perms('devices.manage') @Get(':id/mappings') mappings(@Param('id', ParseUUIDPipe) id: string) { return this.biometric.mappings(id); }
+  @Perms('devices.manage') @Get(':id/mappings') mappings(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string) { return this.biometric.mappings(a, id); }
   @Perms('devices.manage') @Post(':id/mappings') map(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string, @Body() dto: MappingDto) { return this.biometric.map(a, id, dto); }
   @Perms('devices.manage') @Delete(':id/mappings/:mappingId') unmap(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string, @Param('mappingId', ParseUUIDPipe) mappingId: string) { return this.biometric.unmap(a, id, mappingId); }
 }

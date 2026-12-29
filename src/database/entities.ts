@@ -117,6 +117,7 @@ export class CustomerRow {
   @text() notes: string;
   @int() totalVisits: number;
   @money() totalSpent: number;
+  @int() loyaltyStamps: number;
   @timeOrNull() lastVisitAt: Date | null;
   @created() createdAt: Date;
 }
@@ -216,6 +217,7 @@ export class TransactionRow {
   @money() refunded: number;
   @text() manualReason: string;
   @text() cancelReason: string;
+  @uuid() branchId: string;
 }
 
 @Entity('transaction_items')
@@ -303,6 +305,7 @@ export class AttendanceRow {
   @text() reason: string;
   @uuidOrNull() createdBy: string | null;
   @text() createdByName: string;
+  @uuidOrNull() branchId: string | null;
   @created() createdAt: Date;
 }
 
@@ -316,6 +319,7 @@ export class DeviceRow {
   @bool() active: boolean;
   @timeOrNull() lastSeenAt: Date | null;
   @bool() offlineNotified: boolean;
+  @uuid() branchId: string;
   @created() createdAt: Date;
 }
 
@@ -355,6 +359,8 @@ export class ExpenseRow {
   @text() description: string;
   @money() amount: number;
   @bool() voided: boolean;
+  @bool() paidFromDrawer: boolean;
+  @uuid() branchId: string;
   @uuid() createdBy: string;
   @text() createdByName: string;
   @created() createdAt: Date;
@@ -366,7 +372,6 @@ export class ProductRow {
   @text() name: string;
   @text() category: string;
   @text() unit: string;
-  @int() stock: number;
   @int() lowStockAt: number;
   @bool() active: boolean;
   @created() createdAt: Date;
@@ -380,6 +385,7 @@ export class StockMovement {
   @int() quantity: number;
   @text() note: string;
   @text() userName: string;
+  @uuid() branchId: string;
   @created() createdAt: Date;
 }
 
@@ -390,6 +396,7 @@ export class NotificationRow {
   @text() title: string;
   @text() body: string;
   @textOrNull() permission: string | null;
+  @uuidOrNull() branchId: string | null;
   @created() createdAt: Date;
 }
 

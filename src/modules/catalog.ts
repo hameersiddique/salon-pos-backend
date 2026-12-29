@@ -5,9 +5,10 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator';
 import { DataSource, In, IsNull, type EntityManager } from 'typeorm';
-import { CurrentActor, Perms, type Actor } from '../common/auth';
+import { CurrentActor, Perms, Public, type Actor } from '../common/auth';
 import { DateField, MAX_AMOUNT, Trim } from '../common/http';
 import { Audit, SettingsStore } from '../common/shared';
+import { isLoyaltyOn } from '../core/loyalty';
 import { dealOriginal, dealPrice, isDealAvailable } from '../core/pricing';
 import type { Deal, DiscountRule, Service } from '../core/types';
 import { CustomerDiscountRule, DealRow, DealService, DiscountRuleRow, ServiceRow } from '../database/entities';
@@ -225,6 +226,39 @@ export class CatalogService {
   }
 }
 
+/** What the salon's public website may show. Only active services and deals on offer today; nothing internal. */
+@Controller('public')
+class PublicController {
+  constructor(private readonly catalog: CatalogService, private readonly settings: SettingsStore, @InjectDataSource() private readonly db: DataSource) {}
+  @Public() @Get('salon') async salon() {
+    const [settings, services, deals, branches] = await Promise.all([
+      this.settings.get(), this.catalog.services(), this.catalog.dealViews(),
+      this.db.query('SELECT name, address, phone, email, working_days, work_start, work_end, map_url FROM branches WHERE active ORDER BY position, lower(name)'),
+    ]);
+    const name = (id: string) => services.find((s) => s.id === id)?.name ?? '';
+    return {
+      name: settings.salonName, address: settings.address, phone: settings.phone, email: settings.email, logo: settings.logo,
+      currency: settings.currency, precision: settings.precision, timezone: settings.timezone, countryCode: settings.countryCode,
+      workingDays: settings.workingDays, workStart: settings.workStart, workEnd: settings.workEnd,
+      services: services.filter((s) => s.active).map((s) => ({ id: s.id, name: s.name, description: s.description, price: s.price, durationMin: s.durationMin })),
+      deals: deals.filter((d) => d.available).map((d) => ({
+        id: d.id, name: d.name, description: d.description, original: d.original, price: d.price, endDate: d.endDate,
+        services: d.items.map((i) => ({ name: name(i.serviceId), quantity: i.quantity })),
+      })),
+      // The stamp card, when it is on and its reward is still on the price list.
+      loyalty: isLoyaltyOn(settings.loyalty) && services.some((s) => s.id === settings.loyalty.rewardServiceId && s.active) ? {
+        stampsRequired: settings.loyalty.stampsRequired, reward: name(settings.loyalty.rewardServiceId!),
+        earnedWith: settings.loyalty.qualifyingServiceIds.map(name).filter(Boolean),
+      } : null,
+      // Open branches only: where to find them and when.
+      branches: branches.map((b: any) => ({
+        name: b.name, address: b.address, phone: b.phone, email: b.email, workingDays: b.working_days,
+        workStart: b.work_start, workEnd: b.work_end, mapUrl: b.map_url,
+      })),
+    };
+  }
+}
+
 @Controller('services')
 class ServicesController {
   constructor(private readonly catalog: CatalogService) {}
@@ -252,5 +286,5 @@ class RulesController {
   @Perms('discounts.manage') @Delete(':id') remove(@CurrentActor() a: Actor, @Param('id', ParseUUIDPipe) id: string) { return this.catalog.deleteRule(a, id); }
 }
 
-@Module({ controllers: [ServicesController, DealsController, RulesController], providers: [CatalogService], exports: [CatalogService] })
+@Module({ controllers: [PublicController, ServicesController, DealsController, RulesController], providers: [CatalogService], exports: [CatalogService] })
 export class CatalogModule {}

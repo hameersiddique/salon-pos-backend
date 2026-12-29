@@ -78,7 +78,7 @@ export class Client {
       method,
       headers: {
         ...(csrf ? { 'x-requested-with': 'salon' } : {}), ...(cookie ? { cookie } : {}),
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...headers,
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...(this.branch ? { 'x-branch-id': this.branch } : {}), ...headers,
       },
       body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
     });
@@ -105,6 +105,7 @@ export class Client {
   get(path) { return this.send('GET', path); }
   post(path, body) { return this.send('POST', path, { body }); }
   patch(path, body) { return this.send('PATCH', path, { body }); }
+  put(path, body) { return this.send('PUT', path, { body }); }
   del(path) { return this.send('DELETE', path); }
 
   async login(email, password) {

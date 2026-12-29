@@ -4,6 +4,12 @@ import { DEFAULT_SETTINGS } from '../core/defaults';
 import { ENTITIES } from './entities';
 import { Initial1700000000000 } from './migrations/1-initial';
 import { StaffCnicSchedulesServedBy1700000000002 } from './migrations/2-staff-cnic-schedules-served-by';
+import { ServedByPermission1700000000003 } from './migrations/3-served-by-permission';
+import { CashClosing1700000000004 } from './migrations/4-cash-closing';
+import { CashClosingEdits1700000000005 } from './migrations/5-cash-closing-edits';
+import { WhatsappReceipts1700000000006 } from './migrations/6-whatsapp-receipts';
+import { LoyaltyStamps1700000000007 } from './migrations/7-loyalty-stamps';
+import { Branches1700000000008 } from './migrations/8-branches';
 
 class SnakeNaming extends DefaultNamingStrategy implements NamingStrategyInterface {
   columnName(propertyName: string, customName: string | undefined, prefixes: string[]): string {
@@ -14,7 +20,7 @@ class SnakeNaming extends DefaultNamingStrategy implements NamingStrategyInterfa
 export function dataSourceOptions(url: string, ssl: boolean): DataSourceOptions {
   return {
     type: 'postgres', url, ssl: ssl ? { rejectUnauthorized: true } : false,
-    entities: ENTITIES, migrations: [Initial1700000000000, StaffCnicSchedulesServedBy1700000000002], namingStrategy: new SnakeNaming(),
+    entities: ENTITIES, migrations: [Initial1700000000000, StaffCnicSchedulesServedBy1700000000002, ServedByPermission1700000000003, CashClosing1700000000004, CashClosingEdits1700000000005, WhatsappReceipts1700000000006, LoyaltyStamps1700000000007, Branches1700000000008], namingStrategy: new SnakeNaming(),
     synchronize: false, logging: ['error'], poolSize: 15,
     // Plain dates stay as YYYY-MM-DD strings.
     extra: { statement_timeout: 30000, idle_in_transaction_session_timeout: 30000 },
